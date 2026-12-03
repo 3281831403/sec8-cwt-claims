@@ -71,6 +71,9 @@ def _length(info, data, offset):
     if end > len(data):
         raise ValueError("truncated head")
     value = int.from_bytes(data[offset:end], "big")
+    floors = {1: 24, 2: 0x100, 4: 0x10000, 8: 0x100000000}
+    if value < floors[size]:
+        raise ValueError("length is not minimally encoded")
     return value, end
 
 
@@ -109,29 +112,25 @@ def _decode(data, offset):
         return items, offset
     if major == 5:
         pairs = {}
-        seen = set()
+        previous = None
         for _ in range(length):
+            start = offset
             key, offset = _decode(data, offset)
+            encoded_key = data[start:offset]
+            if previous is not None and encoded_key <= previous:
+                raise ValueError("map keys are duplicated or out of order")
+            previous = encoded_key
             value, offset = _decode(data, offset)
             try:
-                seen.add(key)
+                pairs[key] = value
             except TypeError as exc:
                 raise ValueError("map key is not a scalar") from exc
-            pairs[key] = value
         return pairs, offset
     if major == 6:
         if length > 0xFFFFFFFF:
             raise ValueError("tag is out of range")
         inner, offset = _decode(data, offset)
         return Tagged(length, inner), offset
-    if info == 20:
-        return False, offset
-    if info == 21:
-        return True, offset
-    if info == 22:
-        return None, offset
-    if info == 23:
-        return None, offset
     raise ValueError("float and simple values are not allowed")
 
 
@@ -184,7 +183,9 @@ def parse_cwt(token):
     if not isinstance(token, (bytes, bytearray)):
         raise ValueError("token must be bytes")
     outer = decode_cbor(token)
-    structure = outer.value if isinstance(outer, Tagged) else outer
+    if not isinstance(outer, Tagged) or outer.number != CWT_TAG:
+        raise ValueError("token must be wrapped in tag 61")
+    structure = outer.value
     if not isinstance(structure, list) or len(structure) != 4:
         raise ValueError("structure must hold four elements")
     protected_bytes, unprotected, payload, tag = structure
@@ -228,9 +229,12 @@ def check_header(header, policy):
     allowed = policy.get("algs", (5,))
     if not isinstance(allowed, (list, tuple)) or not allowed:
         raise ValueError("policy algs must be a non-empty sequence")
-    crit = header.get(CRIT)
-    if crit is not None and not isinstance(crit, list):
-        return _bad("crit")
+    if algorithm not in allowed:
+        return _bad("alg")
+    if CRIT in header:
+        crit = header[CRIT]
+        if not isinstance(crit, list) or crit:
+            return _bad("crit")
     if KID in header:
         kid = header[KID]
         if not isinstance(kid, (bytes, bytearray)) or not kid:
@@ -251,7 +255,7 @@ def verify_mac(protected, payload, tag, key, algorithm):
     digest = DIGESTS.get(algorithm)
     if digest is None:
         raise ValueError("algorithm is not supported")
-    to_be_macced = bytes(payload)
+    to_be_macced = encode_cbor(["MAC", bytes(protected), bytes(payload)])
     expected = hmac.new(bytes(key), to_be_macced, digest).digest()
     return hmac.compare_digest(expected, bytes(tag))
 
@@ -280,6 +284,8 @@ def check_claims(claims, policy):
     subject = claims.get(SUB)
     if not isinstance(subject, str) or not subject:
         return _bad("sub")
+    if "subject" in policy and subject != policy["subject"]:
+        return _bad("sub")
     audience = policy.get("audience")
     claimed = claims.get(AUD)
     if isinstance(claimed, str):
@@ -288,7 +294,7 @@ def check_claims(claims, policy):
     elif isinstance(claimed, list):
         if not claimed or any(not isinstance(item, str) for item in claimed):
             return _bad("aud")
-        if claimed[0] != audience:
+        if audience not in claimed:
             return _bad("aud")
     else:
         return _bad("aud")
@@ -296,7 +302,7 @@ def check_claims(claims, policy):
     issued = claims.get(IAT)
     if not _integer(expires):
         return _bad("exp")
-    if now > expires + leeway:
+    if now >= expires + leeway:
         return _bad("exp")
     if issued is not None:
         if not _integer(issued):
@@ -313,7 +319,7 @@ def check_claims(claims, policy):
             return _bad("nbf")
     if CTI in claims:
         token_id = claims[CTI]
-        if not isinstance(token_id, (bytes, bytearray)) or len(token_id) < 1:
+        if not isinstance(token_id, (bytes, bytearray)) or len(token_id) != CTI_LENGTH:
             return _bad("cti")
     return {"ok": True, "reason": None}
 
@@ -342,11 +348,17 @@ def validate(token, policy, key):
     if not header["ok"]:
         return _no(header["reason"])
     algorithm = parsed["header"][ALG]
+    try:
+        mac_ok = verify_mac(
+            parsed["protected"], parsed["payload"], parsed["tag"], key, algorithm
+        )
+    except ValueError:
+        return _no("mac")
+    if not mac_ok:
+        return _no("mac")
     claims = check_claims(parsed["claims"], policy)
     if not claims["ok"]:
         return _no(claims["reason"])
-    if not verify_mac(parsed["protected"], parsed["payload"], parsed["tag"], key, algorithm):
-        return _no("mac")
     return {
         "ok": True,
         "reason": None,
@@ -354,7 +366,3 @@ def validate(token, policy, key):
         "alg": algorithm,
         "digest": claim_digest(parsed["claims"]),
     }
-
-
-def _no(reason):
-    return {"ok": False, "reason": reason, "claims": None, "alg": None, "digest": None}
